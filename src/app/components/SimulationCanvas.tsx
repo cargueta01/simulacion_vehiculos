@@ -964,7 +964,7 @@ export function SimulationCanvas() {
         <div className="text-white text-sm space-y-1">
           <div>Vehiculos: {cars.length}</div>
           <div>Semaforos: {trafficLights.length}</div>
-          <div>Vias principales: 3 avenidas + 3 calles</div>
+          <div>Avenidas:</div>
           <div>Intersecciones principales: 9</div>
           <div>Status: {isPlaying ? "Running" : "Paused"}</div>
         </div>
