@@ -218,11 +218,11 @@ export function ControlPanel() {
             </div>
             <div className="flex justify-between">
               <span>Intersections:</span>
-              <span className="text-gray-400">4</span>
+              <span className="text-gray-400">9 main</span>
             </div>
             <div className="flex justify-between">
               <span>Roads:</span>
-              <span className="text-gray-400">4</span>
+              <span className="text-gray-400">6 main roads</span>
             </div>
           </div>
         </Card>
