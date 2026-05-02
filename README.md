@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 
   # Simulación de tráfico urbano
 
@@ -9,3 +10,6 @@
 
   Run `npm run dev` to start the development server.
   
+=======
+# simulacion_vehiculos
+>>>>>>> a197948bd4b4481a0cf716b0a3191caa2511dde0
