@@ -2,6 +2,7 @@ import { useRef, useEffect, useState } from "react";
 import { useDrop } from "react-dnd";
 import { Play, Pause, RotateCcw } from "lucide-react";
 import { Button } from "./ui/button";
+import { SimulationSettings, SimulationStats } from "./ControlPanel";
 
 type Direction = "right" | "left" | "up" | "down";
 type Orientation = "horizontal" | "vertical";
@@ -78,7 +79,7 @@ const EXTRA_AVENUES = [
   "Av. Espana",
 ];
 
-const lightDurations = { green: 8, yellow: 3, red: 8 } as const;
+const yellowDuration = 3;
 
 const getMainCenters = (size: number) => [size * 0.25, size * 0.5, size * 0.75];
 
@@ -150,7 +151,7 @@ const createRoadNetwork = (width: number, height: number): RoadSegment[] => {
   ];
 };
 
-const createTrafficLights = (width: number, height: number): TrafficLight[] => {
+const createTrafficLights = (width: number, height: number, lightDuration: number): TrafficLight[] => {
   const avenues = getMainCenters(width);
   const streets = getMainCenters(height);
   return avenues.flatMap((x, avenueIndex) =>
@@ -170,7 +171,7 @@ const createTrafficLights = (width: number, height: number): TrafficLight[] => {
         controlY: y,
         controlsOrientation: corner.controlsOrientation,
         state: corner.controlsOrientation === "horizontal" ? (horizontalGreen ? "green" : "red") : horizontalGreen ? "red" : "green",
-        timeRemaining: lightDurations[corner.controlsOrientation === "horizontal" ? (horizontalGreen ? "green" : "red") : horizontalGreen ? "red" : "green"],
+        timeRemaining: corner.controlsOrientation === "horizontal" ? (horizontalGreen ? lightDuration : lightDuration) : lightDuration,
       }));
     })
   );
@@ -186,7 +187,13 @@ const placeCar = (car: Car, road: RoadSegment, progress: number, direction: Dire
   return { ...car, x: road.center + offset, y: progress, roadId: road.id, direction, lane };
 };
 
-const makeCar = (id: string, road: RoadSegment, progress: number, seed: number): Car => {
+const makeCar = (
+  id: string,
+  road: RoadSegment,
+  progress: number,
+  seed: number,
+  selectedVehicleType: SimulationSettings["selectedVehicleType"] = "random"
+): Car => {
   const lane = road.kind === "main" ? seed % 2 : 0;
   const fallback: Direction = road.orientation === "horizontal" ? (seed % 2 === 0 ? "right" : "left") : seed % 2 === 0 ? "down" : "up";
   const direction = directionForRoad(road, fallback, lane);
@@ -200,7 +207,7 @@ const makeCar = (id: string, road: RoadSegment, progress: number, seed: number):
       direction,
       lane,
       roadId: road.id,
-      vehicleType: VEHICLE_TYPES[seed % VEHICLE_TYPES.length],
+      vehicleType: selectedVehicleType === "random" ? VEHICLE_TYPES[seed % VEHICLE_TYPES.length] : selectedVehicleType,
     },
     road,
     progress,
@@ -239,16 +246,21 @@ const shouldRespawnAtRoadEnd = (car: Car, road: RoadSegment) => {
   return progress <= road.start + edgeBuffer;
 };
 
-const createInitialCars = (width: number, height: number) => {
+const createInitialCars = (width: number, height: number, count: number, selectedVehicleType: SimulationSettings["selectedVehicleType"]) => {
   const roads = createRoadNetwork(width, height);
-  return Array.from({ length: 46 }, (_, index) => {
+  return Array.from({ length: count }, (_, index) => {
     const road = roads[(index * 5) % roads.length];
     const progress = road.start + ((index * 83) % Math.max(1, road.end - road.start));
-    return makeCar(`car-${index}`, road, progress, index);
+    return makeCar(`car-${index}`, road, progress, index, selectedVehicleType);
   });
 };
 
-export function SimulationCanvas() {
+interface SimulationCanvasProps {
+  settings: SimulationSettings;
+  onStatsChange: (stats: SimulationStats) => void;
+}
+
+export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [cars, setCars] = useState<Car[]>([]);
   const [trafficLights, setTrafficLights] = useState<TrafficLight[]>([]);
@@ -284,8 +296,8 @@ export function SimulationCanvas() {
   const seedCity = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    setCars(createInitialCars(canvas.width, canvas.height));
-    setTrafficLights(createTrafficLights(canvas.width, canvas.height));
+    setCars(createInitialCars(canvas.width, canvas.height, settings.targetVehicles, settings.selectedVehicleType));
+    setTrafficLights(createTrafficLights(canvas.width, canvas.height, settings.lightDuration));
   };
 
   const nearestRoad = (x: number, y: number, width: number, height: number) => {
@@ -306,13 +318,13 @@ export function SimulationCanvas() {
     if (!canvas) return;
     const road = nearestRoad(x, y, canvas.width, canvas.height);
     const progress = road.orientation === "horizontal" ? x : y;
-    setCars((prev) => [...prev, makeCar(Date.now().toString(), road, progress, Math.floor(Math.random() * 1000))]);
+    setCars((prev) => [...prev, makeCar(Date.now().toString(), road, progress, Math.floor(Math.random() * 1000), settings.selectedVehicleType)]);
   };
 
   const addTrafficLight = (x: number, y: number) => {
     setTrafficLights((prev) => [
       ...prev,
-      { id: Date.now().toString(), x, y, state: "red", timeRemaining: lightDurations.red },
+      { id: Date.now().toString(), x, y, state: "red", timeRemaining: settings.lightDuration },
     ]);
   };
 
@@ -352,6 +364,7 @@ export function SimulationCanvas() {
     const current = findRoad(roads, car.roadId);
     const options = crossingRoads(car, roads);
     if (options.length === 0) return car;
+    if (!settings.externalRoutes) return car;
     const chance = current.kind === "main" ? 0.01 : 0.04;
     if (Math.random() > chance) return car;
     const road = options[Math.floor(Math.random() * options.length)];
@@ -361,11 +374,75 @@ export function SimulationCanvas() {
     return { ...placeCar(car, road, progress, direction, lane), turnCooldown: 48 };
   };
 
+  useEffect(() => {
+    const totalVehicles = cars.length;
+    const blockedVehicles = cars.filter((car) => car.crashed || (car.crashedUntil ?? 0) > Date.now()).length;
+    onStatsChange({
+      totalVehicles,
+      sedans: cars.filter((car) => car.vehicleType === "sedan").length,
+      motorcycles: cars.filter((car) => car.vehicleType === "motorcycle").length,
+      cargo: cars.filter((car) => car.vehicleType === "cargo").length,
+      buses: cars.filter((car) => car.vehicleType === "bus").length,
+      trafficLights: trafficLights.length,
+      congestion: totalVehicles === 0 ? 0 : Math.min(100, Math.round((blockedVehicles / totalVehicles) * 100)),
+    });
+  }, [cars, trafficLights, onStatsChange]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    setCars((prev) => {
+      if (prev.length === settings.targetVehicles) return prev;
+      const roads = createRoadNetwork(canvas.width, canvas.height);
+      if (prev.length > settings.targetVehicles) return prev.slice(0, settings.targetVehicles);
+      const nextCars = [...prev];
+      while (nextCars.length < settings.targetVehicles) {
+        const road = roads[(nextCars.length * 5) % roads.length];
+        const progress = road.start + ((nextCars.length * 97) % Math.max(1, road.end - road.start));
+        nextCars.push(makeCar(`car-auto-${Date.now()}-${nextCars.length}`, road, progress, nextCars.length, settings.selectedVehicleType));
+      }
+      return nextCars;
+    });
+  }, [settings.targetVehicles, settings.selectedVehicleType]);
+
+  const forceDetour = (car: Car, roads: RoadSegment[]) => {
+    const options = crossingRoads(car, roads);
+    if (options.length === 0) return car;
+    const current = findRoad(roads, car.roadId);
+    const optionsAwayFromCurrent = options.filter((road) => road.id !== current.id);
+    const road = (optionsAwayFromCurrent.length > 0 ? optionsAwayFromCurrent : options)[
+      Math.floor(Math.random() * (optionsAwayFromCurrent.length > 0 ? optionsAwayFromCurrent.length : options.length))
+    ];
+    const lane = road.kind === "main" ? car.lane : 0;
+    const direction = directionForRoad(road, car.direction, lane);
+    const progress = road.orientation === "horizontal" ? car.x : car.y;
+    return { ...placeCar(car, road, progress, direction, lane), turnCooldown: 70 };
+  };
+
+  const isAheadOnRoad = (car: Car, obstacle: Car, road: RoadSegment, maxDistance: number) => {
+    const carTrack = road.orientation === "horizontal" ? car.y : car.x;
+    const obstacleTrack = road.orientation === "horizontal" ? obstacle.y : obstacle.x;
+    const lateralGap = Math.abs(obstacleTrack - carTrack);
+    if (lateralGap > 8) return false;
+    const forwardDistance =
+      car.direction === "right"
+        ? obstacle.x - car.x
+        : car.direction === "left"
+          ? car.x - obstacle.x
+          : car.direction === "down"
+            ? obstacle.y - car.y
+            : car.y - obstacle.y;
+    return forwardDistance > 0 && forwardDistance < maxDistance;
+  };
+
+  const hasCrashBlockAhead = (car: Car, carsToCheck: Car[], road: RoadSegment) =>
+    carsToCheck.some((other) => other.id !== car.id && other.crashed && isAheadOnRoad(car, other, road, 90));
+
   const shouldStopForLight = (car: Car) => {
     if (!car.roadId.startsWith("main")) return false;
     const carOrientation: Orientation = car.direction === "right" || car.direction === "left" ? "horizontal" : "vertical";
     for (const light of trafficLightsRef.current) {
-      if (light.controlsOrientation !== carOrientation) continue;
+      if (light.controlsOrientation && light.controlsOrientation !== carOrientation) continue;
       if (light.state === "green") continue;
       const lightX = light.controlX ?? light.x;
       const lightY = light.controlY ?? light.y;
@@ -673,6 +750,14 @@ export function SimulationCanvas() {
         ctx.beginPath();
         ctx.arc(light.x + 13, light.y - 19, 7, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(light.x + 10, light.y - 22);
+        ctx.lineTo(light.x + 16, light.y - 16);
+        ctx.moveTo(light.x + 16, light.y - 22);
+        ctx.lineTo(light.x + 10, light.y - 16);
+        ctx.stroke();
       }
     });
   };
@@ -741,6 +826,14 @@ export function SimulationCanvas() {
         ctx.beginPath();
         ctx.arc(car.x + 15, car.y - 14, 7, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(car.x + 12, car.y - 17);
+        ctx.lineTo(car.x + 18, car.y - 11);
+        ctx.moveTo(car.x + 18, car.y - 17);
+        ctx.lineTo(car.x + 12, car.y - 11);
+        ctx.stroke();
       }
     });
   };
@@ -794,10 +887,24 @@ export function SimulationCanvas() {
           if (crashedIds.has(car.id)) return { ...car, crashed: true, crashedUntil: undefined };
           const activeCar = { ...car, turnCooldown: Math.max(0, (car.turnCooldown ?? 0) - 1) };
           let nextCar = maybeTurn(activeCar, roads);
-          const nextRoad = findRoad(roads, nextCar.roadId);
+          let nextRoad = findRoad(roads, nextCar.roadId);
+          const crashBlockAhead = hasCrashBlockAhead(nextCar, prevCars, nextRoad);
+          if (crashBlockAhead) {
+            const canDetourHere = crossingRoads(nextCar, roads).length > 0;
+            const detouredCar = canDetourHere ? forceDetour(nextCar, roads) : nextCar;
+            if (canDetourHere && detouredCar.roadId !== nextCar.roadId) {
+              nextCar = detouredCar;
+              nextRoad = findRoad(roads, nextCar.roadId);
+            }
+          }
           let trafficAhead = false;
           for (const other of prevCars) {
-            if (other.id === nextCar.id || other.roadId !== nextCar.roadId || other.lane !== nextCar.lane) continue;
+            if (other.id === nextCar.id) continue;
+            if (other.crashed && isAheadOnRoad(nextCar, other, nextRoad, 90)) {
+              trafficAhead = true;
+              break;
+            }
+            if (other.roadId !== nextCar.roadId || other.lane !== nextCar.lane) continue;
             const lateralGap =
               nextRoad.orientation === "horizontal" ? Math.abs(other.y - nextCar.y) : Math.abs(other.x - nextCar.x);
             if (lateralGap > 5) continue;
@@ -812,10 +919,11 @@ export function SimulationCanvas() {
             }
           }
           if (!trafficAhead && !shouldStopForLight(nextCar)) {
-            if (nextCar.direction === "right") nextCar = { ...nextCar, x: nextCar.x + nextCar.speed };
-            if (nextCar.direction === "left") nextCar = { ...nextCar, x: nextCar.x - nextCar.speed };
-            if (nextCar.direction === "down") nextCar = { ...nextCar, y: nextCar.y + nextCar.speed };
-            if (nextCar.direction === "up") nextCar = { ...nextCar, y: nextCar.y - nextCar.speed };
+            const speed = nextCar.speed * settings.speedMultiplier;
+            if (nextCar.direction === "right") nextCar = { ...nextCar, x: nextCar.x + speed };
+            if (nextCar.direction === "left") nextCar = { ...nextCar, x: nextCar.x - speed };
+            if (nextCar.direction === "down") nextCar = { ...nextCar, y: nextCar.y + speed };
+            if (nextCar.direction === "up") nextCar = { ...nextCar, y: nextCar.y - speed };
           }
           const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
           if (progress < nextRoad.start - 8 || progress > nextRoad.end + 8) return respawnCar(nextCar, roads);
@@ -824,7 +932,16 @@ export function SimulationCanvas() {
       });
     }, 16);
     return () => clearInterval(interval);
-  }, [isPlaying]);
+  }, [isPlaying, settings.speedMultiplier, settings.externalRoutes]);
+
+  useEffect(() => {
+    setTrafficLights((prev) =>
+      prev.map((light) => ({
+        ...light,
+        timeRemaining: light.state === "yellow" ? yellowDuration : settings.lightDuration,
+      }))
+    );
+  }, [settings.lightDuration]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -833,12 +950,12 @@ export function SimulationCanvas() {
         prev.map((light) => {
           if (light.timeRemaining > 1) return { ...light, timeRemaining: light.timeRemaining - 1 };
           const nextState = getNextLightState(light.state);
-          return { ...light, state: nextState, timeRemaining: lightDurations[nextState] };
+          return { ...light, state: nextState, timeRemaining: nextState === "yellow" ? yellowDuration : settings.lightDuration };
         })
       );
     }, 1000);
     return () => clearInterval(interval);
-  }, [isPlaying]);
+  }, [isPlaying, settings.lightDuration]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -860,12 +977,39 @@ export function SimulationCanvas() {
   const toggleTrafficLight = (id: string) => {
     setTrafficLights((prev) =>
       prev.map((light) => {
-        if (light.id !== id) return light;
+        const target = prev.find((item) => item.id === id);
+        if (!target) return light;
+        const sameIntersection =
+          (light.controlX ?? light.x) === (target.controlX ?? target.x) &&
+          (light.controlY ?? light.y) === (target.controlY ?? target.y);
+        const sameOrientation = light.controlsOrientation === target.controlsOrientation;
+        if (!sameIntersection || !sameOrientation) {
+          if (sameIntersection && target.controlsOrientation && light.controlsOrientation !== target.controlsOrientation) {
+            return {
+              ...light,
+              state: "red",
+              timeRemaining: settings.lightDuration,
+            };
+          }
+          return light;
+        }
         const states: TrafficLight["state"][] = ["red", "yellow", "green"];
-        const nextState = states[(states.indexOf(light.state) + 1) % states.length];
-        return { ...light, state: nextState, timeRemaining: lightDurations[nextState] };
+        const nextState = states[(states.indexOf(target.state) + 1) % states.length];
+        return {
+          ...light,
+          state: nextState,
+          timeRemaining: nextState === "yellow" ? yellowDuration : settings.lightDuration,
+        };
       })
     );
+  };
+
+  const deleteCar = (id: string) => {
+    setCars((prev) => prev.filter((car) => car.id !== id));
+  };
+
+  const deleteTrafficLight = (id: string) => {
+    setTrafficLights((prev) => prev.filter((light) => light.id !== id));
   };
 
   const handleReset = () => {
@@ -885,6 +1029,12 @@ export function SimulationCanvas() {
           if (!rect) return;
           const x = e.clientX - rect.left;
           const y = e.clientY - rect.top;
+          for (const car of cars) {
+            if (Math.hypot(x - (car.x + 15), y - (car.y - 14)) < 9) return;
+          }
+          for (const light of trafficLights) {
+            if (Math.hypot(x - (light.x + 13), y - (light.y - 19)) < 9) return;
+          }
           for (const car of cars) {
             if (Math.hypot(x - car.x, y - car.y) < 16) {
               setDraggedCar(car.id);
@@ -906,6 +1056,18 @@ export function SimulationCanvas() {
           if (!rect) return;
           const x = e.clientX - rect.left;
           const y = e.clientY - rect.top;
+          for (const car of cars) {
+            if (Math.hypot(x - (car.x + 15), y - (car.y - 14)) < 8) {
+              deleteCar(car.id);
+              return;
+            }
+          }
+          for (const light of trafficLights) {
+            if (Math.hypot(x - (light.x + 13), y - (light.y - 19)) < 8) {
+              deleteTrafficLight(light.id);
+              return;
+            }
+          }
           trafficLights.forEach((light) => {
             if (Math.hypot(x - light.x, y - light.y) < 16) toggleTrafficLight(light.id);
           });
@@ -932,9 +1094,17 @@ export function SimulationCanvas() {
             );
             return;
           }
-          const car = cars.find((item) => Math.hypot(x - item.x, y - item.y) < 16);
+          const car = cars.find(
+            (item) =>
+              Math.hypot(x - item.x, y - item.y) < 16 ||
+              Math.hypot(x - (item.x + 15), y - (item.y - 14)) < 11
+          );
           setHoveredCar(car?.id ?? null);
-          const light = trafficLights.find((item) => Math.hypot(x - item.x, y - item.y) < 16);
+          const light = trafficLights.find(
+            (item) =>
+              Math.hypot(x - item.x, y - item.y) < 16 ||
+              Math.hypot(x - (item.x + 13), y - (item.y - 19)) < 11
+          );
           setHoveredLight(light?.id ?? null);
         }}
         onMouseUp={() => {
