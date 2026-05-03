@@ -5,7 +5,7 @@ import { Button } from "./ui/button";
 import { Slider } from "./ui/slider";
 import { Badge } from "./ui/badge";
 import { Separator } from "./ui/separator";
-import { Car, TrafficCone, Plus, Settings, Zap, CircleDot, BarChart3 } from "lucide-react";
+import { Car, TrafficCone, Plus, Settings, Zap, CircleDot, BarChart3, Route } from "lucide-react";
 
 export type VehicleSelection = "random" | "sedan" | "motorcycle" | "cargo" | "bus";
 
@@ -14,7 +14,6 @@ export interface SimulationSettings {
   speedMultiplier: number;
   lightDuration: number;
   selectedVehicleType: VehicleSelection;
-  externalRoutes: boolean;
 }
 
 export interface SimulationStats {
@@ -77,6 +76,28 @@ function DraggableTrafficLight() {
   );
 }
 
+function DraggableDetourZone() {
+  const [{ isDragging }, drag] = useDrag(() => ({
+    type: "detourZone",
+    item: { type: "detourZone" },
+    collect: (monitor) => ({ isDragging: !!monitor.isDragging() }),
+  }));
+
+  return (
+    <div
+      ref={drag}
+      className={`cursor-move p-3 border-2 border-dashed border-yellow-500 bg-yellow-500/10 rounded-lg transition-opacity ${
+        isDragging ? "opacity-50" : "opacity-100"
+      }`}
+    >
+      <div className="flex items-center gap-2 text-yellow-400">
+        <Route className="size-5" />
+        <span className="text-sm">Zona extraoficial</span>
+      </div>
+    </div>
+  );
+}
+
 export function ControlPanel({ settings, stats, onSettingsChange }: ControlPanelProps) {
   const update = (patch: Partial<SimulationSettings>) => onSettingsChange((prev) => ({ ...prev, ...patch }));
 
@@ -114,8 +135,9 @@ export function ControlPanel({ settings, stats, onSettingsChange }: ControlPanel
           <div className="space-y-3">
             <DraggableCar />
             <DraggableTrafficLight />
+            <DraggableDetourZone />
           </div>
-          <p className="text-xs text-gray-400 mt-3">Tambien puedes tocar un semaforo en el mapa para cambiar su color.</p>
+          <p className="text-xs text-gray-400 mt-3">Arrastra la zona extraoficial sobre el tramo donde quieras habilitar carril contrario.</p>
         </Card>
 
         <Separator className="bg-gray-700" />
@@ -183,15 +205,7 @@ export function ControlPanel({ settings, stats, onSettingsChange }: ControlPanel
               <option value="cargo">Transporte de carga</option>
               <option value="bus">Bus / colectivo</option>
             </select>
-            <Button
-              size="sm"
-              variant={settings.externalRoutes ? "secondary" : "outline"}
-              className="w-full"
-              onClick={() => update({ externalRoutes: !settings.externalRoutes })}
-            >
-              Rutas extraoficiales: {settings.externalRoutes ? "activas" : "inactivas"}
-            </Button>
-            <p className="text-xs text-gray-400">La direccion de circulacion se calcula por carril y por ruta.</p>
+            <p className="text-xs text-gray-400">La direccion de circulacion se calcula por carril. Las rutas extraoficiales se colocan arrastrando su zona al mapa.</p>
           </div>
         </Card>
 

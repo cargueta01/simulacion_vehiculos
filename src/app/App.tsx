@@ -10,7 +10,6 @@ export default function App() {
     speedMultiplier: 1,
     lightDuration: 8,
     selectedVehicleType: "random",
-    externalRoutes: true,
   });
   const [stats, setStats] = useState<SimulationStats>({
     totalVehicles: 0,

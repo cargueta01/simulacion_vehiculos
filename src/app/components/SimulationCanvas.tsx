@@ -23,6 +23,7 @@ interface Car {
   laneSide?: LaneSide;
   turnCooldown?: number;
   laneCooldown?: number;
+  stoppedTicks?: number;
   crashed?: boolean;
   crashedUntil?: number;
 }
@@ -59,13 +60,23 @@ interface CityBlock {
   row: number;
 }
 
+interface DetourZone {
+  id: string;
+  roadId: string;
+  orientation: Orientation;
+  center: number;
+  start: number;
+  end: number;
+}
+
 const MAIN_ROAD_WIDTH = 78;
 const LOCAL_ROAD_WIDTH = 18;
+const LANE_MATCH_TOLERANCE = 8;
 const MAIN_LANE_OFFSETS: Record<Direction, number[]> = {
-  right: [-25, -11],
-  left: [11, 25],
-  down: [-25, -11],
-  up: [11, 25],
+  right: [-29, -10],
+  left: [10, 29],
+  down: [-29, -10],
+  up: [10, 29],
 };
 const VEHICLE_COLORS = ["#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED", "#DB2777", "#0891B2", "#EA580C"];
 const VEHICLE_TYPES: VehicleType[] = ["sedan", "motorcycle", "cargo", "bus"];
@@ -236,13 +247,48 @@ const makeCar = (
   );
 };
 
-const respawnCar = (car: Car, roads: RoadSegment[]): Car => {
-  const road = roads[Math.floor(Math.random() * roads.length)];
-  const lane = road.kind === "main" ? Math.floor(Math.random() * 2) : 0;
-  const fallback: Direction =
+const hasSpawnClearance = (road: RoadSegment, progress: number, lane: number, direction: Direction, cars: Car[], ignoreId: string) => {
+  const ghost = placeCar(
+    {
+      id: ignoreId,
+      x: 0,
+      y: 0,
+      color: "#000000",
+      speed: 1,
+      direction,
+      lane,
+      roadId: road.id,
+      vehicleType: "sedan",
+      laneSide: "normal",
+    },
+    road,
+    progress,
+    direction,
+    lane
+  );
+  return !cars.some((other) => other.id !== ignoreId && other.roadId === road.id && Math.hypot(other.x - ghost.x, other.y - ghost.y) < 42);
+};
+
+const respawnCar = (car: Car, roads: RoadSegment[], cars: Car[] = []): Car => {
+  let road = roads[Math.floor(Math.random() * roads.length)];
+  let lane = road.kind === "main" ? Math.floor(Math.random() * 2) : 0;
+  let fallback: Direction =
     road.orientation === "horizontal" ? (Math.random() > 0.5 ? "right" : "left") : Math.random() > 0.5 ? "down" : "up";
-  const direction = directionForRoad(road, fallback, lane);
-  const progress = direction === "right" || direction === "down" ? road.start + 6 : road.end - 6;
+  let direction = directionForRoad(road, fallback, lane);
+  let progress = direction === "right" || direction === "down" ? road.start + 14 : road.end - 14;
+  for (let attempt = 0; attempt < 18; attempt += 1) {
+    road = roads[Math.floor(Math.random() * roads.length)];
+    const candidateLane = road.kind === "main" ? Math.floor(Math.random() * 2) : 0;
+    fallback = road.orientation === "horizontal" ? (Math.random() > 0.5 ? "right" : "left") : Math.random() > 0.5 ? "down" : "up";
+    const candidateDirection = directionForRoad(road, fallback, candidateLane);
+    const candidateProgress = candidateDirection === "right" || candidateDirection === "down" ? road.start + 14 : road.end - 14;
+    if (hasSpawnClearance(road, candidateProgress, candidateLane, candidateDirection, cars, car.id)) {
+      lane = candidateLane;
+      direction = candidateDirection;
+      progress = candidateProgress;
+      break;
+    }
+  }
   return placeCar(
     {
       ...car,
@@ -253,6 +299,7 @@ const respawnCar = (car: Car, roads: RoadSegment[]): Car => {
       crashedUntil: undefined,
       laneSide: "normal",
       laneCooldown: 0,
+      stoppedTicks: 0,
     },
     road,
     progress,
@@ -286,9 +333,11 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [cars, setCars] = useState<Car[]>([]);
   const [trafficLights, setTrafficLights] = useState<TrafficLight[]>([]);
+  const [detourZones, setDetourZones] = useState<DetourZone[]>([]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [hoveredCar, setHoveredCar] = useState<string | null>(null);
   const [hoveredLight, setHoveredLight] = useState<string | null>(null);
+  const [hoveredDetourZone, setHoveredDetourZone] = useState<string | null>(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [draggedCar, setDraggedCar] = useState<string | null>(null);
   const [draggedLight, setDraggedLight] = useState<string | null>(null);
@@ -296,8 +345,10 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
   const animationRef = useRef<number>();
   const carsRef = useRef<Car[]>([]);
   const trafficLightsRef = useRef<TrafficLight[]>([]);
+  const detourZonesRef = useRef<DetourZone[]>([]);
   const hoveredCarRef = useRef<string | null>(null);
   const hoveredLightRef = useRef<string | null>(null);
+  const hoveredDetourZoneRef = useRef<string | null>(null);
 
   useEffect(() => {
     carsRef.current = cars;
@@ -308,12 +359,20 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
   }, [trafficLights]);
 
   useEffect(() => {
+    detourZonesRef.current = detourZones;
+  }, [detourZones]);
+
+  useEffect(() => {
     hoveredCarRef.current = hoveredCar;
   }, [hoveredCar]);
 
   useEffect(() => {
     hoveredLightRef.current = hoveredLight;
   }, [hoveredLight]);
+
+  useEffect(() => {
+    hoveredDetourZoneRef.current = hoveredDetourZone;
+  }, [hoveredDetourZone]);
 
   const seedCity = () => {
     const canvas = canvasRef.current;
@@ -350,8 +409,27 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     ]);
   };
 
+  const addDetourZone = (x: number, y: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const road = nearestRoad(x, y, canvas.width, canvas.height);
+    const progress = road.orientation === "horizontal" ? x : y;
+    const length = 190;
+    setDetourZones((prev) => [
+      ...prev,
+      {
+        id: Date.now().toString(),
+        roadId: road.id,
+        orientation: road.orientation,
+        center: road.center,
+        start: Math.max(road.start, progress - length / 2),
+        end: Math.min(road.end, progress + length / 2),
+      },
+    ]);
+  };
+
   const [{ isOver }, drop] = useDrop(() => ({
-    accept: ["car", "trafficLight"],
+    accept: ["car", "trafficLight", "detourZone"],
     drop: (item: { type: string }, monitor) => {
       const offset = monitor.getClientOffset();
       const canvas = canvasRef.current;
@@ -361,6 +439,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
       const y = offset.y - rect.top;
       if (item.type === "car") addCar(x, y);
       if (item.type === "trafficLight") addTrafficLight(x, y);
+      if (item.type === "detourZone") addDetourZone(x, y);
     },
     collect: (monitor) => ({ isOver: !!monitor.isOver() }),
   }));
@@ -383,10 +462,10 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
 
   const maybeTurn = (car: Car, roads: RoadSegment[]) => {
     if ((car.turnCooldown ?? 0) > 0) return car;
+    if (resolveLaneSide(car) !== "normal") return car;
     const current = findRoad(roads, car.roadId);
     const options = crossingRoads(car, roads);
     if (options.length === 0) return car;
-    if (!settings.externalRoutes) return car;
     const chance = current.kind === "main" ? 0.01 : 0.04;
     if (Math.random() > chance) return car;
     const road = options[Math.floor(Math.random() * options.length)];
@@ -398,7 +477,16 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
 
   useEffect(() => {
     const totalVehicles = cars.length;
-    const blockedVehicles = cars.filter((car) => car.crashed || (car.crashedUntil ?? 0) > Date.now()).length;
+    const now = Date.now();
+    const crashedVehicles = cars.filter((car) => car.crashed || (car.crashedUntil ?? 0) > now).length;
+    const queuedVehicles = cars.filter((car) => (car.stoppedTicks ?? 0) > 18 && !car.crashed && (car.crashedUntil ?? 0) <= now).length;
+    const densityPressure = Math.min(100, (totalVehicles / 90) * 80 + Math.max(0, totalVehicles - 70) * 0.6);
+    const queuePressure = totalVehicles === 0 ? 0 : Math.min(100, (queuedVehicles / totalVehicles) * 150);
+    const crashPressure = totalVehicles === 0 ? 0 : Math.min(100, (crashedVehicles / totalVehicles) * 220);
+    const congestion =
+      totalVehicles === 0
+        ? 0
+        : Math.min(100, Math.round(Math.max(densityPressure * 0.85, densityPressure * 0.55 + queuePressure * 0.35 + crashPressure * 0.1)));
     onStatsChange({
       totalVehicles,
       sedans: cars.filter((car) => car.vehicleType === "sedan").length,
@@ -406,7 +494,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
       cargo: cars.filter((car) => car.vehicleType === "cargo").length,
       buses: cars.filter((car) => car.vehicleType === "bus").length,
       trafficLights: trafficLights.length,
-      congestion: totalVehicles === 0 ? 0 : Math.min(100, Math.round((blockedVehicles / totalVehicles) * 100)),
+      congestion,
     });
   }, [cars, trafficLights, onStatsChange]);
 
@@ -475,7 +563,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
       const carTrack = road.orientation === "horizontal" ? car.y : car.x;
       const obstacleTrack = road.orientation === "horizontal" ? other.y : other.x;
       const lateralGap = Math.abs(obstacleTrack - carTrack);
-      if (lateralGap > 18) continue;
+      if (lateralGap > LANE_MATCH_TOLERANCE) continue;
       const distance = forwardDistanceOnRoad(car, other);
       if (distance <= 0) continue;
       nearest = nearest === null ? distance : Math.min(nearest, distance);
@@ -499,7 +587,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     const carTrack = road.orientation === "horizontal" ? car.y : car.x;
     const obstacleTrack = road.orientation === "horizontal" ? obstacle.y : obstacle.x;
     const lateralGap = Math.abs(obstacleTrack - carTrack);
-    if (lateralGap > 18) return false;
+    if (lateralGap > LANE_MATCH_TOLERANCE) return false;
     const forwardDistance = forwardDistanceOnRoad(car, obstacle);
     return forwardDistance > 0 && forwardDistance < maxDistance;
   };
@@ -518,6 +606,33 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
         (other.crashed || (other.crashedUntil ?? 0) > now) &&
         isAheadOnSide(car, other, road, 95)
     );
+
+  const zoneForCar = (car: Car, road: RoadSegment) => {
+    const progress = road.orientation === "horizontal" ? car.x : car.y;
+    return detourZones.find((zone) => zone.roadId === road.id && progress >= zone.start && progress <= zone.end);
+  };
+
+  const hasDetourZoneBeforeCrash = (car: Car, road: RoadSegment, crashDistance: number | null) => {
+    if (crashDistance === null) return false;
+    const progress = road.orientation === "horizontal" ? car.x : car.y;
+    return detourZones.some((zone) => {
+      if (zone.roadId !== road.id) return false;
+      const movingForward = car.direction === "right" || car.direction === "down";
+      const crashProgress = movingForward ? progress + crashDistance : progress - crashDistance;
+      if (movingForward) return zone.end >= progress - 20 && zone.start <= crashProgress + 20;
+      return zone.start <= progress + 20 && zone.end >= crashProgress - 20;
+    });
+  };
+
+  const opposingTrafficReservedByZone = (car: Car, carsToCheck: Car[], road: RoadSegment) => {
+    const zone = zoneForCar(car, road);
+    if (!zone || resolveLaneSide(car) !== "normal") return false;
+    return carsToCheck.some((other) => {
+      if (other.id === car.id || other.roadId !== car.roadId || resolveLaneSide(other) !== "opposite") return false;
+      const otherProgress = road.orientation === "horizontal" ? other.x : other.y;
+      return otherProgress >= zone.start - 25 && otherProgress <= zone.end + 25;
+    });
+  };
 
   const shouldStopForLight = (car: Car) => {
     if (!car.roadId.startsWith("main")) return false;
@@ -784,6 +899,45 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     streets.forEach((road) => drawLabel(ctx, road.name ?? "", width * 0.5, road.center - 27, 0, 11));
   };
 
+  const drawDetourZones = (ctx: CanvasRenderingContext2D) => {
+    detourZonesRef.current.forEach((zone) => {
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = "#FACC15";
+      ctx.strokeStyle = "#92400E";
+      ctx.lineWidth = 2;
+      if (zone.orientation === "horizontal") {
+        ctx.fillRect(zone.start, zone.center - 36, zone.end - zone.start, 18);
+        ctx.fillRect(zone.start, zone.center + 18, zone.end - zone.start, 18);
+        ctx.strokeRect(zone.start, zone.center - 36, zone.end - zone.start, 72);
+        drawLabel(ctx, "CARRIL REVERSIBLE", (zone.start + zone.end) / 2, zone.center - 45, 0, 10);
+      } else {
+        ctx.fillRect(zone.center - 36, zone.start, 18, zone.end - zone.start);
+        ctx.fillRect(zone.center + 18, zone.start, 18, zone.end - zone.start);
+        ctx.strokeRect(zone.center - 36, zone.start, 72, zone.end - zone.start);
+        drawLabel(ctx, "CARRIL REVERSIBLE", zone.center - 45, (zone.start + zone.end) / 2, -Math.PI / 2, 10);
+      }
+      if (hoveredDetourZoneRef.current === zone.id) {
+        const buttonX = zone.orientation === "horizontal" ? zone.end + 12 : zone.center + 45;
+        const buttonY = zone.orientation === "horizontal" ? zone.center - 42 : zone.start - 12;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#EF4444";
+        ctx.beginPath();
+        ctx.arc(buttonX, buttonY, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(buttonX - 4, buttonY - 4);
+        ctx.lineTo(buttonX + 4, buttonY + 4);
+        ctx.moveTo(buttonX + 4, buttonY - 4);
+        ctx.lineTo(buttonX - 4, buttonY + 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+  };
+
   const drawTrafficSigns = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
     const avenues = getMainCenters(width);
     const streets = getMainCenters(height);
@@ -929,6 +1083,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     drawCityBlocks(ctx, canvas.width, canvas.height);
     drawMainRoads(ctx, canvas.width, canvas.height, roads);
+    drawDetourZones(ctx);
     drawTrafficSigns(ctx, canvas.width, canvas.height);
     drawTrafficLights(ctx);
     drawCars(ctx);
@@ -962,8 +1117,8 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
 
         return prevCars.map((car) => {
           const road = findRoad(roads, car.roadId);
-          if (!road) return respawnCar(car, roads);
-          if (shouldRespawnAtRoadEnd(car, road)) return respawnCar(car, roads);
+          if (!road) return respawnCar(car, roads, prevCars);
+          if (shouldRespawnAtRoadEnd(car, road)) return respawnCar(car, roads, prevCars);
           if (car.crashed || (car.crashedUntil ?? 0) > now) return car;
           if (crashedIds.has(car.id)) return { ...car, crashed: true, crashedUntil: undefined };
           const activeCar = {
@@ -973,23 +1128,15 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
           };
           let nextCar = maybeTurn(activeCar, roads);
           let nextRoad = findRoad(roads, nextCar.roadId);
-          const crashBlockAhead = hasCrashBlockAhead(nextCar, prevCars, nextRoad, now);
           const crashBlockOnSide = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, resolveLaneSide(nextCar), now);
-          if ((crashBlockAhead || crashBlockOnSide) && settings.externalRoutes) {
-            const canDetourHere = crossingRoads(nextCar, roads).length > 0;
-            const detouredCar = canDetourHere ? forceDetour(nextCar, roads) : nextCar;
-            if (canDetourHere && detouredCar.roadId !== nextCar.roadId) {
-              nextCar = detouredCar;
-              nextRoad = findRoad(roads, nextCar.roadId);
-            }
-          }
           let trafficAhead = false;
 
           const laneSide = resolveLaneSide(nextCar);
           const crashDistance = distanceToCrashAhead(nextCar, prevCars, nextRoad, laneSide, now);
           const nextCrossingDistance = distanceToNextCrossing(nextCar, nextRoad, roads);
+          const canUseDetourZone = hasDetourZoneBeforeCrash(nextCar, nextRoad, crashDistance);
           const allowApproachForDetour =
-            settings.externalRoutes &&
+            canUseDetourZone &&
             crashDistance !== null &&
             nextCrossingDistance !== null &&
             nextCrossingDistance + 10 < crashDistance;
@@ -1010,22 +1157,19 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
               if (other.id === checkCar.id) continue;
               if (other.roadId !== checkCar.roadId) continue;
               const otherSide = resolveLaneSide(other);
-
-              if (other.lane === lane) {
-                const overlapDistance = Math.hypot(virtualCar.x - other.x, virtualCar.y - other.y);
-                if (overlapDistance < 18) return { hasTraffic: true, crash: other.crashed };
-
-                if (otherSide !== side) {
-                  const axisGap = nextRoad.orientation === "horizontal" ? Math.abs(other.x - virtualCar.x) : Math.abs(other.y - virtualCar.y);
-                  if (axisGap < 180) return { hasTraffic: true, crash: other.crashed };
-                  continue;
-                }
-              }
-
-              if (other.lane !== lane || otherSide !== side) continue;
               const otherIsCrashed = other.crashed || (other.crashedUntil ?? 0) > now;
+              const lateralGap =
+                nextRoad.orientation === "horizontal" ? Math.abs(virtualCar.y - other.y) : Math.abs(virtualCar.x - other.x);
+              if (lateralGap > LANE_MATCH_TOLERANCE) continue;
+              const axisGap = nextRoad.orientation === "horizontal" ? Math.abs(other.x - virtualCar.x) : Math.abs(other.y - virtualCar.y);
+
+              if (axisGap < 18) return { hasTraffic: true, crash: otherIsCrashed };
               if (otherIsCrashed && isAheadOnRoad(virtualCar, other, nextRoad, 90)) {
                 return { hasTraffic: true, crash: true };
+              }
+
+              if (otherSide !== side && axisGap < 95) {
+                return { hasTraffic: true, crash: false };
               }
 
               const ahead =
@@ -1051,36 +1195,31 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
 
           let canChangeLane = (nextCar.laneCooldown ?? 0) === 0;
 
-          // Sistema de rutas extraoficiales (Evasion de carril)
-          if (trafficAhead && settings.externalRoutes && nextRoad.kind === "main" && canChangeLane) {
-            const alternateLane = nextCar.lane === 0 ? 1 : 0;
-            const alternateLaneCheck = checkLaneTraffic(nextCar, alternateLane, laneSide);
-
-            if (!crashAheadOnSide && !alternateLaneCheck.hasTraffic) {
+          // Rutas extraoficiales: usar temporalmente carril contrario solo ante choque.
+          if (
+            canUseDetourZone &&
+            nextRoad.kind === "main" &&
+            canChangeLane &&
+            laneSide === "normal" &&
+            (currentLaneCheck.hasTraffic || crashAheadOnSide)
+          ) {
+            const oppositeCheck = checkLaneTraffic(nextCar, nextCar.lane, "opposite");
+            const oppositeCrash = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, "opposite", now);
+            if (!oppositeCheck.hasTraffic && !oppositeCrash && safeToMerge) {
               const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
               nextCar = placeCar(
-                { ...nextCar, lane: alternateLane, laneSide, laneCooldown: 24 },
+                { ...nextCar, laneSide: "opposite", laneCooldown: 44 },
                 nextRoad,
                 progress,
                 nextCar.direction,
-                alternateLane
+                nextCar.lane
               );
               trafficAhead = false;
-            } else if (laneSide === "normal") {
-              const oppositeCheck = checkLaneTraffic(nextCar, nextCar.lane, "opposite");
-              const oppositeCrash = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, "opposite", now);
-              if (!oppositeCheck.hasTraffic && !oppositeCrash && safeToMerge) {
-                const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
-                nextCar = placeCar(
-                  { ...nextCar, laneSide: "opposite", laneCooldown: 36 },
-                  nextRoad,
-                  progress,
-                  nextCar.direction,
-                  nextCar.lane
-                );
-                trafficAhead = false;
-              }
             }
+          }
+
+          if (opposingTrafficReservedByZone(nextCar, prevCars, nextRoad)) {
+            trafficAhead = true;
           }
 
           canChangeLane = (nextCar.laneCooldown ?? 0) === 0;
@@ -1099,7 +1238,8 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
             }
           }
 
-          if (!trafficAhead && !shouldStopForLight(nextCar)) {
+          const shouldMove = !trafficAhead && !shouldStopForLight(nextCar);
+          if (shouldMove) {
             const speed = nextCar.speed * settings.speedMultiplier;
             if (nextCar.direction === "right") nextCar = { ...nextCar, x: nextCar.x + speed };
             if (nextCar.direction === "left") nextCar = { ...nextCar, x: nextCar.x - speed };
@@ -1107,13 +1247,17 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
             if (nextCar.direction === "up") nextCar = { ...nextCar, y: nextCar.y - speed };
           }
           const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
-          if (progress < nextRoad.start - 8 || progress > nextRoad.end + 8) return respawnCar(nextCar, roads);
-          return nextCar;
+          const distanceToExit =
+            nextCar.direction === "right" || nextCar.direction === "down" ? nextRoad.end - progress : progress - nextRoad.start;
+          const stuckTicks = shouldMove ? 0 : (nextCar.stoppedTicks ?? 0) + 1;
+          if (progress < nextRoad.start - 8 || progress > nextRoad.end + 8) return respawnCar(nextCar, roads, prevCars);
+          if (!nextCar.crashed && stuckTicks > 220 && distanceToExit < 90) return respawnCar(nextCar, roads, prevCars);
+          return { ...nextCar, stoppedTicks: stuckTicks };
         });
       });
     }, 16);
     return () => clearInterval(interval);
-  }, [isPlaying, settings.speedMultiplier, settings.externalRoutes]);
+  }, [isPlaying, settings.speedMultiplier, detourZones]);
 
   useEffect(() => {
     setTrafficLights((prev) =>
@@ -1193,8 +1337,28 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     setTrafficLights((prev) => prev.filter((light) => light.id !== id));
   };
 
+  const deleteDetourZone = (id: string) => {
+    setDetourZones((prev) => prev.filter((zone) => zone.id !== id));
+  };
+
+  const detourZoneDeletePoint = (zone: DetourZone) => ({
+    x: zone.orientation === "horizontal" ? zone.end + 12 : zone.center + 45,
+    y: zone.orientation === "horizontal" ? zone.center - 42 : zone.start - 12,
+  });
+
+  const findDetourZoneAt = (x: number, y: number) =>
+    detourZones.find((zone) => {
+      const deletePoint = detourZoneDeletePoint(zone);
+      if (Math.hypot(x - deletePoint.x, y - deletePoint.y) < 12) return true;
+      if (zone.orientation === "horizontal") {
+        return x >= zone.start && x <= zone.end && y >= zone.center - 40 && y <= zone.center + 40;
+      }
+      return y >= zone.start && y <= zone.end && x >= zone.center - 40 && x <= zone.center + 40;
+    });
+
   const handleReset = () => {
     seedCity();
+    setDetourZones([]);
     setIsPlaying(false);
   };
 
@@ -1215,6 +1379,10 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
           }
           for (const light of trafficLights) {
             if (Math.hypot(x - (light.x + 13), y - (light.y - 19)) < 9) return;
+          }
+          for (const zone of detourZones) {
+            const deletePoint = detourZoneDeletePoint(zone);
+            if (Math.hypot(x - deletePoint.x, y - deletePoint.y) < 12) return;
           }
           for (const car of cars) {
             if (Math.hypot(x - car.x, y - car.y) < 16) {
@@ -1246,6 +1414,13 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
           for (const light of trafficLights) {
             if (Math.hypot(x - (light.x + 13), y - (light.y - 19)) < 8) {
               deleteTrafficLight(light.id);
+              return;
+            }
+          }
+          for (const zone of detourZones) {
+            const deletePoint = detourZoneDeletePoint(zone);
+            if (Math.hypot(x - deletePoint.x, y - deletePoint.y) < 12) {
+              deleteDetourZone(zone.id);
               return;
             }
           }
@@ -1287,6 +1462,8 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
               Math.hypot(x - (item.x + 13), y - (item.y - 19)) < 11
           );
           setHoveredLight(light?.id ?? null);
+          const zone = findDetourZoneAt(x, y);
+          setHoveredDetourZone(zone?.id ?? null);
         }}
         onMouseUp={() => {
           setDraggedCar(null);
@@ -1295,6 +1472,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
         onMouseLeave={() => {
           setHoveredCar(null);
           setHoveredLight(null);
+          setHoveredDetourZone(null);
           setDraggedCar(null);
           setDraggedLight(null);
         }}
