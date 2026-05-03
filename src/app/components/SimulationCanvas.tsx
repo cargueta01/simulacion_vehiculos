@@ -8,6 +8,7 @@ type Direction = "right" | "left" | "up" | "down";
 type Orientation = "horizontal" | "vertical";
 type RoadKind = "main" | "local";
 type VehicleType = "sedan" | "motorcycle" | "cargo" | "bus";
+type LaneSide = "normal" | "opposite";
 
 interface Car {
   id: string;
@@ -19,7 +20,9 @@ interface Car {
   lane: number;
   roadId: string;
   vehicleType: VehicleType;
+  laneSide?: LaneSide;
   turnCooldown?: number;
+  laneCooldown?: number;
   crashed?: boolean;
   crashedUntil?: number;
 }
@@ -94,9 +97,25 @@ const laneOffset = (road: RoadSegment, direction: Direction, lane: number) =>
 
 const directionForRoad = (road: RoadSegment, preferred: Direction, lane: number): Direction => {
   if (road.kind === "local" && road.direction) return road.direction;
-  if (road.orientation === "horizontal") return preferred === "left" || lane === 1 ? "left" : "right";
-  return preferred === "up" || lane === 1 ? "up" : "down";
+  if (road.orientation === "horizontal") {
+    if (preferred === "left" || preferred === "right") return preferred;
+    return lane === 1 ? "left" : "right";
+  }
+  if (preferred === "up" || preferred === "down") return preferred;
+  return lane === 1 ? "up" : "down";
 };
+
+const oppositeDirection = (direction: Direction): Direction => {
+  if (direction === "right") return "left";
+  if (direction === "left") return "right";
+  if (direction === "down") return "up";
+  return "down";
+};
+
+const resolveLaneSide = (car: Car): LaneSide => car.laneSide ?? "normal";
+
+const laneOffsetForCar = (road: RoadSegment, direction: Direction, lane: number, laneSide: LaneSide) =>
+  laneOffset(road, laneSide === "opposite" ? oppositeDirection(direction) : direction, lane);
 
 const createBlocks = (width: number, height: number): CityBlock[] => {
   const avenues = getMainCenters(width);
@@ -180,11 +199,12 @@ const createTrafficLights = (width: number, height: number, lightDuration: numbe
 const findRoad = (roads: RoadSegment[], id: string) => roads.find((road) => road.id === id) ?? roads[0];
 
 const placeCar = (car: Car, road: RoadSegment, progress: number, direction: Direction, lane: number): Car => {
-  const offset = laneOffset(road, direction, lane);
+  const laneSide = resolveLaneSide(car);
+  const offset = laneOffsetForCar(road, direction, lane, laneSide);
   if (road.orientation === "horizontal") {
-    return { ...car, x: progress, y: road.center + offset, roadId: road.id, direction, lane };
+    return { ...car, x: progress, y: road.center + offset, roadId: road.id, direction, lane, laneSide: laneSide === "normal" ? undefined : laneSide };
   }
-  return { ...car, x: road.center + offset, y: progress, roadId: road.id, direction, lane };
+  return { ...car, x: road.center + offset, y: progress, roadId: road.id, direction, lane, laneSide: laneSide === "normal" ? undefined : laneSide };
 };
 
 const makeCar = (
@@ -231,6 +251,8 @@ const respawnCar = (car: Car, roads: RoadSegment[]): Car => {
       vehicleType: VEHICLE_TYPES[Math.floor(Math.random() * VEHICLE_TYPES.length)],
       crashed: false,
       crashedUntil: undefined,
+      laneSide: "normal",
+      laneCooldown: 0,
     },
     road,
     progress,
@@ -371,7 +393,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     const lane = road.kind === "main" ? car.lane : 0;
     const direction = directionForRoad(road, car.direction, lane);
     const progress = road.orientation === "horizontal" ? car.x : car.y;
-    return { ...placeCar(car, road, progress, direction, lane), turnCooldown: 48 };
+    return { ...placeCar({ ...car, laneSide: "normal", laneCooldown: 24 }, road, progress, direction, lane), turnCooldown: 48 };
   };
 
   useEffect(() => {
@@ -416,7 +438,7 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     const lane = road.kind === "main" ? car.lane : 0;
     const direction = directionForRoad(road, car.direction, lane);
     const progress = road.orientation === "horizontal" ? car.x : car.y;
-    return { ...placeCar(car, road, progress, direction, lane), turnCooldown: 70 };
+    return { ...placeCar({ ...car, laneSide: "normal", laneCooldown: 24 }, road, progress, direction, lane), turnCooldown: 70 };
   };
 
   const isAheadOnRoad = (car: Car, obstacle: Car, road: RoadSegment, maxDistance: number) => {
@@ -435,8 +457,67 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
     return forwardDistance > 0 && forwardDistance < maxDistance;
   };
 
-  const hasCrashBlockAhead = (car: Car, carsToCheck: Car[], road: RoadSegment) =>
-    carsToCheck.some((other) => other.id !== car.id && other.crashed && isAheadOnRoad(car, other, road, 90));
+  const forwardDistanceOnRoad = (car: Car, obstacle: Car) =>
+    car.direction === "right"
+      ? obstacle.x - car.x
+      : car.direction === "left"
+        ? car.x - obstacle.x
+        : car.direction === "down"
+          ? obstacle.y - car.y
+          : car.y - obstacle.y;
+
+  const distanceToCrashAhead = (car: Car, carsToCheck: Car[], road: RoadSegment, side: LaneSide, now: number) => {
+    let nearest: number | null = null;
+    for (const other of carsToCheck) {
+      if (other.id === car.id || other.roadId !== car.roadId) continue;
+      if (resolveLaneSide(other) !== side) continue;
+      if (!other.crashed && (other.crashedUntil ?? 0) <= now) continue;
+      const carTrack = road.orientation === "horizontal" ? car.y : car.x;
+      const obstacleTrack = road.orientation === "horizontal" ? other.y : other.x;
+      const lateralGap = Math.abs(obstacleTrack - carTrack);
+      if (lateralGap > 18) continue;
+      const distance = forwardDistanceOnRoad(car, other);
+      if (distance <= 0) continue;
+      nearest = nearest === null ? distance : Math.min(nearest, distance);
+    }
+    return nearest;
+  };
+
+  const distanceToNextCrossing = (car: Car, road: RoadSegment, roads: RoadSegment[]) => {
+    const carPos = road.orientation === "horizontal" ? car.x : car.y;
+    const candidates = roads
+      .filter((other) => other.id !== road.id && other.orientation !== road.orientation)
+      .map((other) => (road.orientation === "horizontal" ? other.center : other.center))
+      .filter((coord) => coord >= road.start && coord <= road.end);
+    const ahead = candidates.filter((coord) => (car.direction === "right" || car.direction === "down" ? coord > carPos + 4 : coord < carPos - 4));
+    if (ahead.length === 0) return null;
+    const nearest = car.direction === "right" || car.direction === "down" ? Math.min(...ahead) : Math.max(...ahead);
+    return Math.abs(nearest - carPos);
+  };
+
+  const isAheadOnSide = (car: Car, obstacle: Car, road: RoadSegment, maxDistance: number) => {
+    const carTrack = road.orientation === "horizontal" ? car.y : car.x;
+    const obstacleTrack = road.orientation === "horizontal" ? obstacle.y : obstacle.x;
+    const lateralGap = Math.abs(obstacleTrack - carTrack);
+    if (lateralGap > 18) return false;
+    const forwardDistance = forwardDistanceOnRoad(car, obstacle);
+    return forwardDistance > 0 && forwardDistance < maxDistance;
+  };
+
+  const hasCrashBlockAhead = (car: Car, carsToCheck: Car[], road: RoadSegment, now: number) =>
+    carsToCheck.some(
+      (other) => other.id !== car.id && (other.crashed || (other.crashedUntil ?? 0) > now) && isAheadOnRoad(car, other, road, 90)
+    );
+
+  const hasCrashBlockOnSide = (car: Car, carsToCheck: Car[], road: RoadSegment, side: LaneSide, now: number) =>
+    carsToCheck.some(
+      (other) =>
+        other.id !== car.id &&
+        other.roadId === car.roadId &&
+        resolveLaneSide(other) === side &&
+        (other.crashed || (other.crashedUntil ?? 0) > now) &&
+        isAheadOnSide(car, other, road, 95)
+    );
 
   const shouldStopForLight = (car: Car) => {
     if (!car.roadId.startsWith("main")) return false;
@@ -885,11 +966,16 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
           if (shouldRespawnAtRoadEnd(car, road)) return respawnCar(car, roads);
           if (car.crashed || (car.crashedUntil ?? 0) > now) return car;
           if (crashedIds.has(car.id)) return { ...car, crashed: true, crashedUntil: undefined };
-          const activeCar = { ...car, turnCooldown: Math.max(0, (car.turnCooldown ?? 0) - 1) };
+          const activeCar = {
+            ...car,
+            turnCooldown: Math.max(0, (car.turnCooldown ?? 0) - 1),
+            laneCooldown: Math.max(0, (car.laneCooldown ?? 0) - 1),
+          };
           let nextCar = maybeTurn(activeCar, roads);
           let nextRoad = findRoad(roads, nextCar.roadId);
-          const crashBlockAhead = hasCrashBlockAhead(nextCar, prevCars, nextRoad);
-          if (crashBlockAhead) {
+          const crashBlockAhead = hasCrashBlockAhead(nextCar, prevCars, nextRoad, now);
+          const crashBlockOnSide = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, resolveLaneSide(nextCar), now);
+          if ((crashBlockAhead || crashBlockOnSide) && settings.externalRoutes) {
             const canDetourHere = crossingRoads(nextCar, roads).length > 0;
             const detouredCar = canDetourHere ? forceDetour(nextCar, roads) : nextCar;
             if (canDetourHere && detouredCar.roadId !== nextCar.roadId) {
@@ -898,26 +984,121 @@ export function SimulationCanvas({ settings, onStatsChange }: SimulationCanvasPr
             }
           }
           let trafficAhead = false;
-          for (const other of prevCars) {
-            if (other.id === nextCar.id) continue;
-            if (other.crashed && isAheadOnRoad(nextCar, other, nextRoad, 90)) {
-              trafficAhead = true;
-              break;
+
+          const laneSide = resolveLaneSide(nextCar);
+          const crashDistance = distanceToCrashAhead(nextCar, prevCars, nextRoad, laneSide, now);
+          const nextCrossingDistance = distanceToNextCrossing(nextCar, nextRoad, roads);
+          const allowApproachForDetour =
+            settings.externalRoutes &&
+            crashDistance !== null &&
+            nextCrossingDistance !== null &&
+            nextCrossingDistance + 10 < crashDistance;
+          const safeToMerge = crashDistance === null || crashDistance > 28;
+          const crashAheadOnSide = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, laneSide, now);
+          const buildLaneCar = (baseCar: Car, lane: number, side: LaneSide) => {
+            const progress = nextRoad.orientation === "horizontal" ? baseCar.x : baseCar.y;
+            const offset = laneOffsetForCar(nextRoad, baseCar.direction, lane, side);
+            if (nextRoad.orientation === "horizontal") {
+              return { ...baseCar, x: progress, y: nextRoad.center + offset, lane, laneSide: side };
             }
-            if (other.roadId !== nextCar.roadId || other.lane !== nextCar.lane) continue;
-            const lateralGap =
-              nextRoad.orientation === "horizontal" ? Math.abs(other.y - nextCar.y) : Math.abs(other.x - nextCar.x);
-            if (lateralGap > 5) continue;
-            const ahead =
-              (nextCar.direction === "right" && other.x > nextCar.x) ||
-              (nextCar.direction === "left" && other.x < nextCar.x) ||
-              (nextCar.direction === "down" && other.y > nextCar.y) ||
-              (nextCar.direction === "up" && other.y < nextCar.y);
-            if (ahead && Math.hypot(nextCar.x - other.x, nextCar.y - other.y) < 27) {
-              trafficAhead = true;
-              break;
+            return { ...baseCar, x: nextRoad.center + offset, y: progress, lane, laneSide: side };
+          };
+
+          const checkLaneTraffic = (checkCar: Car, lane: number, side: LaneSide) => {
+            const virtualCar = buildLaneCar(checkCar, lane, side);
+            for (const other of prevCars) {
+              if (other.id === checkCar.id) continue;
+              if (other.roadId !== checkCar.roadId) continue;
+              const otherSide = resolveLaneSide(other);
+
+              if (other.lane === lane) {
+                const overlapDistance = Math.hypot(virtualCar.x - other.x, virtualCar.y - other.y);
+                if (overlapDistance < 18) return { hasTraffic: true, crash: other.crashed };
+
+                if (otherSide !== side) {
+                  const axisGap = nextRoad.orientation === "horizontal" ? Math.abs(other.x - virtualCar.x) : Math.abs(other.y - virtualCar.y);
+                  if (axisGap < 180) return { hasTraffic: true, crash: other.crashed };
+                  continue;
+                }
+              }
+
+              if (other.lane !== lane || otherSide !== side) continue;
+              const otherIsCrashed = other.crashed || (other.crashedUntil ?? 0) > now;
+              if (otherIsCrashed && isAheadOnRoad(virtualCar, other, nextRoad, 90)) {
+                return { hasTraffic: true, crash: true };
+              }
+
+              const ahead =
+                (virtualCar.direction === "right" && other.x > virtualCar.x) ||
+                (virtualCar.direction === "left" && other.x < virtualCar.x) ||
+                (virtualCar.direction === "down" && other.y > virtualCar.y) ||
+                (virtualCar.direction === "up" && other.y < virtualCar.y);
+
+              if (ahead && Math.hypot(virtualCar.x - other.x, virtualCar.y - other.y) < 27) {
+                return { hasTraffic: true, crash: false };
+              }
+            }
+            return { hasTraffic: false, crash: false };
+          };
+
+          const currentLaneCheck = checkLaneTraffic(nextCar, nextCar.lane, laneSide);
+          trafficAhead = currentLaneCheck.hasTraffic || crashAheadOnSide;
+          if (allowApproachForDetour && currentLaneCheck.crash) {
+            trafficAhead = false;
+          } else if (allowApproachForDetour && crashAheadOnSide && !currentLaneCheck.hasTraffic) {
+            trafficAhead = false;
+          }
+
+          let canChangeLane = (nextCar.laneCooldown ?? 0) === 0;
+
+          // Sistema de rutas extraoficiales (Evasion de carril)
+          if (trafficAhead && settings.externalRoutes && nextRoad.kind === "main" && canChangeLane) {
+            const alternateLane = nextCar.lane === 0 ? 1 : 0;
+            const alternateLaneCheck = checkLaneTraffic(nextCar, alternateLane, laneSide);
+
+            if (!crashAheadOnSide && !alternateLaneCheck.hasTraffic) {
+              const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
+              nextCar = placeCar(
+                { ...nextCar, lane: alternateLane, laneSide, laneCooldown: 24 },
+                nextRoad,
+                progress,
+                nextCar.direction,
+                alternateLane
+              );
+              trafficAhead = false;
+            } else if (laneSide === "normal") {
+              const oppositeCheck = checkLaneTraffic(nextCar, nextCar.lane, "opposite");
+              const oppositeCrash = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, "opposite", now);
+              if (!oppositeCheck.hasTraffic && !oppositeCrash && safeToMerge) {
+                const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
+                nextCar = placeCar(
+                  { ...nextCar, laneSide: "opposite", laneCooldown: 36 },
+                  nextRoad,
+                  progress,
+                  nextCar.direction,
+                  nextCar.lane
+                );
+                trafficAhead = false;
+              }
             }
           }
+
+          canChangeLane = (nextCar.laneCooldown ?? 0) === 0;
+          if (nextCar.laneSide === "opposite" && nextRoad.kind === "main" && canChangeLane) {
+            const returnCheck = checkLaneTraffic(nextCar, nextCar.lane, "normal");
+            const normalCrash = hasCrashBlockOnSide(nextCar, prevCars, nextRoad, "normal", now);
+            if (!returnCheck.hasTraffic && !normalCrash) {
+              const progress = nextRoad.orientation === "horizontal" ? nextCar.x : nextCar.y;
+              nextCar = placeCar(
+                { ...nextCar, laneSide: "normal", laneCooldown: 24 },
+                nextRoad,
+                progress,
+                nextCar.direction,
+                nextCar.lane
+              );
+            }
+          }
+
           if (!trafficAhead && !shouldStopForLight(nextCar)) {
             const speed = nextCar.speed * settings.speedMultiplier;
             if (nextCar.direction === "right") nextCar = { ...nextCar, x: nextCar.x + speed };
